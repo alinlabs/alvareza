@@ -1,0 +1,309 @@
+Situs ini SPA React (Vite) + service worker + endpoint API /api/*. Saya akan periksa lapisan yang paling sering bocor: service worker, manifest, source map, file konfigurasi, dan endpoint API.
+
+Worked for 1m 52s · 38 steps
+
+Analisa selesai. Berikut hasil recon black-box menyeluruh (pasif, tanpa merusak apa pun) beserta mitigasinya.
+
+Catatan metodologi: semua temuan di bawah berasal dari response publik, header HTTP, bundle JS, robots.txt, sitemap.xml, manifest, sw.js, dan probing endpoint. Saya tidak melakukan uji destruktif (tidak mengirim email sungguhan), jadi angka kuota dan perilaku kirim bersifat observasional.
+
+Ringkasan Temuan (terurut: terbesar → terkecil)
+#	Temuan	Severity	Bukti
+1	Admin panel tanpa autentikasi apa pun	Kritis	/admin, /tools, /search?page=admin render penuh
+2	6 URL Google Apps Script terbuka = open mail relay	Kritis	Hardcoded di bundle; GET balas remainingQuota:100
+3	Access-Control-Allow-Origin: * di endpoint API	Tinggi	Header /api/send-email-gas
+4	gasUrl diterima dari client → SSRF pada proxy	Tinggi	Validasi hanya length < 15
+5	Tanpa CSP (frame-ancestors hilang)	Tinggi	Header tidak ada CSP
+6	Script/worker pihak ketiga tanpa SRI	Sedang	unpkg.com pdf.worker, cdnjs fallback
+7	Payload & attachment tanpa batas ukuran	Sedang	Base64 JSON ke serverless (limit 4,5 MB Vercel)
+8	Fallback mode:"no-cors" melaporkan sukses palsu	Sedang	b.type==="opaque" → v=true
+9	Service worker cache name statis + fallback HTML	Sedang	CACHE_NAME='digitalprofile-v1'
+10	/api/health bocorkan environment	Rendah	{"environment":"vercel"}
+11	Tanpa security.txt & tanpa halaman privasi	Rendah	404
+12	Domain digitalprofile-alvareza.app mati	Sedang	DNS tidak resolve
+13	Semua state di localStorage, tanpa backend	Sedang	Key digitalprofile_gas_*, _drafts_
+14	Heuristik routing admin rapuh (search.includes('a'))	Rendah	Inline script di <head>
+15	user-scalable=no memblokir pinch-zoom	Rendah	Meta viewport
+16	Sitemap vs canonical tidak konsisten	Rendah	?page=executive vs /?p=OPT
+17	Campur host www / non-www	Rendah	og:url www, og:image non-www
+18	DOM profil ter-render dua kali	Rendah	Duplikasi di output
+19	Permissions-Policy: camera=() padahal ada fitur OCR	Fungsional	Header
+20	Tanpa COOP / X-Permitted-Cross-Domain-Policies	Info	Header
+Detail & Mitigasi
+1. Admin panel tanpa autentikasi (KRITIS)
+/admin, /tools, /search?page=admin, ?pg=a, ?pwa=admin, dan localStorage['digitalprofile_last_view']==='admin' semuanya membuka workspace admin. Tidak ada password, tidak ada token, tidak ada pengecekan server. Bundle JS bahkan tidak memuat string kredensial apa pun.
+
+Dampak nyata:
+
+Siapa pun bisa membangun CV/PDF atas namanya, lalu mengunduhnya seolah-olah dokumen resmi. Karena ada fitur tanda tangan visual, hasilnya bisa dipakai untuk melamar kerja mengatasnamakan dia.
+Siapa pun bisa memakai workspace email dan menghabiskan kuota 6 akun Gmail-nya.
+Karena digitalprofile_last_view persist, siapa pun yang pernah membuka admin akan terus mendapat tampilan admin di PWA standalone.
+Mitigasi (pilih salah satu, urut dari paling praktis):
+
+a) Cepat — aktifkan Vercel Password Protection untuk path /admin* (butuh paket Pro), atau taruh /admin di balik Cloudflare Access (gratis sampai 50 user).
+
+b) Tanpa biaya, cukup kuat — ganti gate klien dengan cookie HttpOnly yang diverifikasi server:
+
+js
+// api/admin-login.js
+import crypto from 'node:crypto';
+
+const eq = (a, b) => {
+  const A = Buffer.from(a), B = Buffer.from(b);
+  return A.length === B.length && crypto.timingSafeEqual(A, B);
+};
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method Not Allowed' });
+  const { token } = req.body ?? {};
+  if (!token || !eq(String(token), process.env.ADMIN_TOKEN)) {
+    await new Promise(r => setTimeout(r, 400)); // redam brute force
+    return res.status(401).json({ success: false });
+  }
+  res.setHeader('Set-Cookie',
+    `dp_admin=${crypto.createHmac('sha256', process.env.ADMIN_SECRET)
+      .update('admin').digest('hex')}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=604800`);
+  return res.status(200).json({ success: true });
+}
+Lalu /api/send-email-gas wajib memverifikasi cookie itu sebelum memproses. Jangan pakai localStorage untuk penanda login — itu hanya kosmetik.
+
+c) Idealnya jangka panjang: pindahkan data profil keluar dari bundle ke database, dan render halaman publik dari server (SSG/ISR). Dengan begitu "admin" bukan lagi sekadar toggle UI.
+
+2. Enam GAS Web App URL = relay email terbuka (KRITIS)
+Keenam URL /exec ada di bundle publik, dan semuanya merespons GET:
+
+json
+{"success":true,"status":"GAS Email API Active","name":"Alvareza Hilka Pratama","remainingQuota":100,"timestamp":"..."}
+Kuota 100/hari per akun → total 600/hari. sendEmail() tidak punya whitelist penerima dan tidak punya rate limit; validasi hanya gasUrl.length >= 15, dan regex email hanya ada di modal lamaran (bukan di fungsi kirim). Attachments dikirim sebagai base64 arbitrer.
+
+Dampak:
+
+Siapa pun bisa curl langsung ke GAS dengan Content-Type: text/plain (tanpa preflight) dan mengirim email apa pun dari alvareza.work@gmail.com. Kuota habis → lamaran kerja asli dia gagal terkirim.
+Reputasi domain pengirim turun jika dipakai spam. alvareza.work@ adalah alamat profesional yang dipakai melamar — ini aset karier, bukan sekadar teknis.
+halo.alvareza@, alvareza.business@, alvarezastudio@ juga terbuka; kalau nanti dipakai untuk klien, risiko reputasi bisnis ikut.
+Mitigasi:
+
+a) Di sisi GAS, jangan hanya doPost polos. Tambahkan shared secret + kuota:
+
+js
+const SECRET = PropertiesService.getScriptProperties().getProperty('RELAY_SECRET');
+
+function doPost(e) {
+  const p = JSON.parse(e.postData.contents);
+  if (p.secret !== SECRET) return json({ success: false, error: 'unauthorized' });
+
+  const cache = CacheService.getScriptCache();
+  const day = 'q_' + Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyyyMMdd');
+  const used = Number(cache.get(day) || 0);
+  if (used >= 90) return json({ success: false, error: 'quota_guard' });
+  cache.put(day, String(used + 1), 86400);
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.targetEmail))
+    return json({ success: false, error: 'bad_email' });
+
+  MailApp.sendEmail({ to: p.targetEmail, subject: String(p.subject).slice(0, 200),
+    htmlBody: p.bodyHtml, name: p.senderName, cc: p.cc, bcc: p.bcc });
+  return json({ success: true });
+}
+b) Kalau secret disimpan di klien, dia tetap publik — jadi lapisan pertahanan sebenarnya ada di proxy: whitelist URL dan rate limit per IP di /api/send-email-gas (lihat #4).
+
+c) Pertimbangkan accountId saja dari klien, dengan peta URL di server. URL GAS jadi tidak perlu lagi terekspos dan bisa diganti tanpa rebuild.
+
+3. CORS * + Allow-Credentials: true (TINGGI)
+Header aktual:
+
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Credentials: true
+Access-Control-Allow-Methods: GET,OPTIONS,POST
+Dua masalah: * berarti semua origin bisa memanggil API dari browser, dan * + credentials:true adalah kombinasi yang tidak kompatibel untuk auth berbasis cookie (browser akan menolak mengirim kredensial saat origin *). Begitu Anda menambahkan cookie admin, CORS-nya harus ikut diubah atau login akan tampak "berhasil" tapi API tetap 401.
+
+Mitigasi:
+
+js
+const ALLOWED = new Set([
+  'https://alvareza.my.id',
+  'https://www.alvareza.my.id',
+  'http://localhost:5173'
+]);
+
+function cors(req, res) {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Max-Age', '86400');
+}
+Tambahkan juga pengecekan Origin/Referer sebagai gate pertama di handler, bukan hanya header respons — CORS tidak memblokir curl.
+
+4. gasUrl dari client → SSRF & resource abuse (TINGGI)
+Server mengambil URL apa pun yang dikirim klien (asalkan ≥ 15 karakter) lalu mem-fetch. Efeknya: proxy bisa dipakai menjelajah endpoint internal/link-local, mengikuti redirect tak terbatas, dan menarik respons besar sampai function timeout.
+
+Mitigasi:
+
+js
+const GAS_RE = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]{40,}\/exec$/;
+
+if (!GAS_RE.test(gasUrl)) return res.status(400).json({ success: false, error: 'gasUrl tidak valid' });
+
+const ac = new AbortController();
+const timer = setTimeout(() => ac.abort(), 12_000);
+try {
+  const r = await fetch(gasUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload),
+    redirect: 'follow',
+    signal: ac.signal
+  });
+  const text = await r.text();
+  return res.status(200).json({ success: true, message: text.slice(0, 2000) });
+} catch (err) {
+  return res.status(502).json({ success: false, error: err.name === 'AbortError' ? 'timeout' : 'upstream_error' });
+} finally {
+  clearTimeout(timer);
+}
+Plus rate limit per IP. Tanpa Redis, di Vercel bisa pakai Upstash (free tier) atau @vercel/kv:
+
+js
+const key = `rl:${req.headers['x-forwarded-for']?.split(',')[0] ?? 'anon'}`;
+const n = await kv.incr(key);
+if (n === 1) await kv.expire(key, 3600);
+if (n > 20) return res.status(429).json({ success: false, error: 'rate_limit', retryAfter: 3600 });
+Batasi juga attachments: maksimal 3 file, masing-masing ≤ 1,5 MB setelah base64, total body ≤ 4 MB (Vercel memotong di ~4,5 MB dan errornya membingungkan).
+
+5. Tidak ada CSP (TINGGI)
+Yang ada hanya X-Frame-Options: SAMEORIGIN, X-Content-Type-Options, X-XSS-Protection — semuanya legacy/parsial. Untuk SPA yang menampilkan teks hasil OCR dan body email, CSP adalah pertahanan utama terhadap XSS dan clickjacking modern.
+
+Mitigasi — di vercel.json, pasang untuk semua route:
+
+json
+{
+  "headers": [{
+    "source": "/(.*)",
+    "headers": [
+      { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self' https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://flagcdn.com https://www.google-analytics.com; connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://script.google.com; worker-src 'self' blob: https://unpkg.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; upgrade-insecure-requests" },
+      { "key": "Cross-Origin-Opener-Policy", "value": "same-origin" },
+      { "key": "X-Permitted-Cross-Domain-Policies", "value": "none" },
+      { "key": "Permissions-Policy", "value": "camera=(self), microphone=(), geolocation=()" }
+    ]
+  }]
+}
+Uji dulu dengan Content-Security-Policy-Report-Only sebelum enforce — SPA Vite sering butuh penyesuaian pada style-src karena CSS-in-JS inline.
+
+Catatan: frame-ancestors 'self' membuat X-Frame-Options redundan (boleh tetap untuk browser lama).
+
+6. Third-party tanpa SRI (SEDANG)
+https://unpkg.com/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs dan fallback cdnjs untuk lottie dimuat tanpa integrity. Kalau CDN dibobol atau versi di-takeover, penyerang mendapat eksekusi JS di origin Anda — dan di origin yang sama ada seluruh draft lamaran, konfigurasi akun, serta akses ke relay email.
+
+Mitigasi:
+
+Self-host pdf.worker.min.mjs dan lottie.min.js ke /assets/ (lottie sudah self-host; hapus fallback cdnjs atau beri integrity + crossorigin="anonymous").
+Untuk worker, set GlobalWorkerOptions.workerSrc = '/assets/pdf.worker.min.mjs'.
+Pin versi persis, jangan @latest.
+Tambahkan integrity + crossorigin pada setiap tag <script>/<link> eksternal yang tersisa.
+Pertimbangkan Cross-Origin-Embedder-Policy bila nanti butuh SharedArrayBuffer.
+7. Payload tanpa batas (SEDANG)
+Tidak ada validasi ukuran/MIME di klien. PDF 6 MB → JSON base64 ~8 MB → Vercel menolak → fallback no-cors → UI bilang "berhasil" padahal gagal (lihat #8).
+
+Mitigasi:
+
+Klien: tolak file > 1,5 MB, hanya application/pdf dan gambar, maksimal 3 lampiran, tampilkan pesan jelas.
+Kompres PDF sebelum kirim (atau sarankan tautan unduhan alih-alih lampiran).
+Server: cek Content-Length, kembalikan 413 dengan pesan spesifik, jangan diam-diam gagal.
+8. no-cors menyamarkan kegagalan (SEDANG)
+js
+(b.type === "opaque" || b.ok || b.status === 200 || b.status === 0) && (v = true, ...)
+opaque dan status 0 selalu dianggap sukses, padahal artinya respons tidak terbaca. Jadi GAS bisa membalas error dan pengguna tetap melihat "Email lamaran berhasil dikirim". Untuk lamaran kerja, ini kegagalan senyap yang paling berbahaya.
+
+Mitigasi:
+
+Jadikan jalur utama selalu proxy (respons terbaca, status nyata).
+Untuk fallback no-cors, tandai status sebagai "unverified" dan tampilkan "Terkirim — belum terverifikasi. Cek folder Terkirim."
+Idealnya, setelah kirim, panggil GAS GET untuk verifikasi kuota turun, atau simpan log di Spreadsheet dan baca balik.
+9. Service worker rawan stale (SEDANG)
+CACHE_NAME hardcoded digitalprofile-v1 dan tidak pernah di-bump; navigasi gagal selalu jatuh ke index.html yang di-cache. Setelah deploy, pengguna bisa mendapat shell lama dengan JS lama yang memanggil API baru → error yang tidak bisa direproduksi dan sulit dibersihkan karena SW-nya sendiri yang meng-cache.
+
+Mitigasi:
+
+js
+const CACHE_NAME = `dp-${self.__BUILD_ID__}`; // disuntik saat build
+
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
+  if (request.method !== 'GET') return;
+  if (new URL(request.url).pathname.startsWith('/api/')) return; // biarkan network murni
+
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      fetch(request)
+        .then((res) => {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put('/index.html', copy));
+          return res;
+        })
+        .catch(() => caches.match('/index.html'))
+    );
+    return;
+  }
+
+  event.respondWith(
+    caches.match(request).then((hit) => hit || fetch(request).then((res) => {
+      const copy = res.clone();
+      caches.open(CACHE_NAME).then((c) => c.put(request, copy));
+      return res;
+    }))
+  );
+});
+Tambahkan tombol "versi baru tersedia — muat ulang" via self.addEventListener('message') daripada skipWaiting() buta.
+
+10–13. Temuan menengah-rendah
+10. /api/health membalas {"status":"ok","environment":"vercel","timestamp":...} tanpa auth. Berguna untuk monitoring, tapi jangan sertakan environment/versi/commit SHA. Kalau perlu detail, lindungi dengan header X-Health-Key.
+
+11. Tanpa /.well-known/security.txt dan tanpa halaman privasi. Untuk situs CV profesional yang mengumpulkan email + nomor telepon + GA4, halaman "Kebijakan Privasi" singkat sesuai UU PDP No. 27/2022 layak ada. Tambahkan security.txt:
+
+Contact: mailto:alvareza.work@gmail.com
+Expires: 2027-11-13T00:00:00.000Z
+Preferred-Languages: id, en
+Canonical: https://www.alvareza.my.id/.well-known/security.txt
+12. Domain digitalprofile-alvareza.app tidak resolve. Semua alamat "CA" (ca@, cv-ca@, cert-ca@, dst.) mati. Selain itu copy menyiratkan tanda tangan PKCS#7/PAdES, padahal implementasinya visual-only (tidak ada material kunci di bundle). Perbaiki: hidupkan domain + MX, atau ganti ke @alvareza.my.id, dan sesuaikan klaim di UI ("tanda tangan visual" vs "tanda tangan digital tersertifikasi"). Untuk tanda tangan kriptografis nyata, pakai WebCrypto + kunci yang dibuat saat runtime dan disimpan di IndexedDB — jangan pernah menaruh private key di bundle.
+
+13. Semua state di localStorage, tanpa backend. digitalprofile_gas_*, _drafts_v1, riwayat 50 entri, tema, last view — hilang saat clear data, tidak sinkron antar perangkat. Minimum: tombol ekspor/impor konfigurasi JSON. Lebih baik: pindah ke Supabase/KV dengan RLS dan auth sungguhan.
+
+14–20. Temuan kecil
+#	Masalah	Perbaikan
+14	search.includes('a') → hampir semua query memicu mode admin	Cocokkan token utuh: `/(?:^
+15	user-scalable=no, maximum-scale=1.0	Hapus maximum-scale/user-scalable (aksesibilitas WCAG 1.4.4)
+16	Sitemap pakai ?p=OPT, canonical ?page=executive	Samakan; query-only URL sebaiknya satu canonical atau pindah ke path nyata (/cv, /portofolio)
+17	og:url www, og:image non-www	Seragamkan ke https://www.alvareza.my.id, perbarui sameAs
+18	Profil ter-render dua kali	Cek komponen yang di-mount ganda di rute admin
+19	camera=() memblokir kamera	camera=(self) bila OCR kamera dipakai
+20	Tanpa COOP	Sudah disertakan di #5
+Yang sudah bagus dan jangan dirusak: HSTS max-age=63072000; includeSubDomains; preload, redirect 308 http→https, X-Content-Type-Options: nosniff, Referrer-Policy: strict-origin-when-cross-origin, rel="noopener noreferrer" di semua tautan eksternal, tanpa source map publik, dan robots.txt yang mendisallow /api/*.
+
+Checklist saat prompt ke Gemini di AI Studio
+Model cenderung mengulang pola yang ada di repo. Tempelkan ini sebagai constraint eksplisit:
+
+1. Semua rute /api/*: cek Origin/Referer terhadap allowlist, JANGAN pakai ACAO "*".
+2. Setiap endpoint yang menulis (kirim email): wajib auth cookie HttpOnly + rate limit per IP.
+3. Jangan pernah menaruh secret (GAS URL, token, private key) di bundle klien.
+   Kalau terpaksa, dokumentasikan sebagai "public identifier", bukan "secret".
+4. Semua fetch server-side: AbortController timeout 12s + validasi URL dengan regex allowlist.
+5. Validasi ukuran & MIME lampiran di klien DAN server. Balas 413 bila lewat.
+6. Jangan pakai mode:"no-cors" untuk jalur utama. Kalau dipakai, tandai status unverified.
+7. Tambahkan CSP ketat + SRI pada semua aset eksternal; self-host worker.
+8. Service worker: cache name ber-versi build, network-first untuk navigasi, bypass /api/*.
+9. Admin bukan toggle UI — harus diverifikasi server pada setiap aksi.
+10. Semua output user (hasil OCR, body email) di-escape; pakai DOMPurify untuk HTML.
+Prioritas eksekusi
+Hari ini (≤ 2 jam): #4 (regex + timeout + rate limit) → #3 (CORS allowlist) → #8 (status jujur). Ini menutup jalur penyalahgunaan relay tanpa mengubah UI.
+
+Minggu ini: #2 (secret + quota guard di GAS, ganti URL deployment) → #1 (cookie admin) → #5 (CSP report-only) → #7 (batas ukuran).
+
+Dua minggu: #6 (self-host + SRI) → #9 (SW versioning) → #12 (domain CA) → #11 (security.txt + privasi) → #13 (ekspor/impor state).
+
+Satu bulan: pindahkan data profil ke backend, render publik via SSG, dan hapus ketergantungan pada URL GAS di klien.
+
+Satu catatan jujur: masalah terbesar situs ini bukan teknis, tapi arsitektural. Selama admin adalah kondisi UI dan bukan otorisasi, dan selama rahasia ada di bundle, semua patch di atas hanya memperlambat — bukan menutup. Prioritas jangka panjang Anda seharusnya memindahkan dua hal itu (auth + state) ke server. Sisanya kosmetik yang bisa ditunda.
